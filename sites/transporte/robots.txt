@@ -2,6 +2,7 @@ User-agent: *
 Allow: /
 Disallow: /panel.html
 Disallow: /conductor.html
+Disallow: /cliente.html
 Disallow: /api/
 
 Sitemap: https://logistica.grupodtodo.com/sitemap.xml
