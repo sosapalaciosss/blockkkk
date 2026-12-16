@@ -15,9 +15,11 @@
   node_bundler = "esbuild"
 
 # --- API de rastreo (función) ---------------------------------------------
+# Las páginas llaman a /.netlify/functions/api. Esta regla va PRIMERO para que
+# las reglas de dominio de abajo nunca la reescriban hacia una carpeta.
 [[redirects]]
-  from = "/api/*"
-  to = "/.netlify/functions/api/:splat"
+  from = "/.netlify/functions/*"
+  to = "/.netlify/functions/:splat"
   status = 200
   force = true
 
@@ -77,6 +79,8 @@
     X-Content-Type-Options = "nosniff"
     X-Frame-Options = "SAMEORIGIN"
     Referrer-Policy = "strict-origin-when-cross-origin"
+    Strict-Transport-Security = "max-age=31536000"
+    Permissions-Policy = "camera=(), microphone=(), payment=()"
 
 [[headers]]
   for = "/assets/*"
@@ -87,3 +91,45 @@
   for = "/grupo/assets/*"
   [headers.values]
     Cache-Control = "public, max-age=604800"
+
+# Plataforma de rastreo: solo scripts propios, sin incrustar en otros sitios.
+[[headers]]
+  for = "/cliente.html"
+  [headers.values]
+    Content-Security-Policy = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data: https://tile.openstreetmap.org; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+    Permissions-Policy = "geolocation=(self), camera=(), microphone=(), payment=()"
+
+# Plataforma de rastreo: solo scripts propios, sin incrustar en otros sitios.
+[[headers]]
+  for = "/panel.html"
+  [headers.values]
+    Content-Security-Policy = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data: https://tile.openstreetmap.org; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+    Permissions-Policy = "geolocation=(self), camera=(), microphone=(), payment=()"
+
+# Plataforma de rastreo: solo scripts propios, sin incrustar en otros sitios.
+[[headers]]
+  for = "/conductor.html"
+  [headers.values]
+    Content-Security-Policy = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data: https://tile.openstreetmap.org; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+    Permissions-Policy = "geolocation=(self), camera=(), microphone=(), payment=()"
+
+# Plataforma de rastreo: solo scripts propios, sin incrustar en otros sitios.
+[[headers]]
+  for = "/transporte/cliente.html"
+  [headers.values]
+    Content-Security-Policy = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data: https://tile.openstreetmap.org; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+    Permissions-Policy = "geolocation=(self), camera=(), microphone=(), payment=()"
+
+# Plataforma de rastreo: solo scripts propios, sin incrustar en otros sitios.
+[[headers]]
+  for = "/transporte/panel.html"
+  [headers.values]
+    Content-Security-Policy = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data: https://tile.openstreetmap.org; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+    Permissions-Policy = "geolocation=(self), camera=(), microphone=(), payment=()"
+
+# Plataforma de rastreo: solo scripts propios, sin incrustar en otros sitios.
+[[headers]]
+  for = "/transporte/conductor.html"
+  [headers.values]
+    Content-Security-Policy = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data: https://tile.openstreetmap.org; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+    Permissions-Policy = "geolocation=(self), camera=(), microphone=(), payment=()"

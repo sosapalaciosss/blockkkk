@@ -22,7 +22,7 @@ aparte.
    escribir ningún comando de build.
 2. Espera el primer deploy. Verás el hub en la dirección `*.netlify.app` que
    te asigne Netlify. En esa misma dirección puedes revisar las otras dos
-   páginas en `/distribuidora/` y `/transporte/`, y la API en `/api/salud`.
+   páginas en `/distribuidora/` y `/transporte/`, y la API en `/.netlify/functions/api?accion=salud`.
 3. **Dominios.** En *Domain management → Add a domain* agrega, al mismo sitio:
    - `grupodtodo.com` (márcalo como dominio principal)
    - `www.grupodtodo.com`
@@ -45,36 +45,61 @@ aparte.
 
 A partir de ahí, **cada push a la rama conectada publica solo**.
 
-### Variables de entorno (opcionales)
+### Variables de entorno
 
-En *Site configuration → Environment variables*:
-
-| Variable             | Para qué                                                                 |
-|----------------------|--------------------------------------------------------------------------|
-| `CLAVE_ADMIN`        | Si la defines, crear viajes y recargar datos de ejemplo exigen el encabezado `x-clave` con ese valor. Recomendado. |
-| `UMBRAL_ALERTA_MIN`  | Minutos sin cambios para marcar un viaje como atascado en el panel. Por defecto 60. |
+Las de la plataforma de rastreo se explican en la sección siguiente.
 
 ## La plataforma de rastreo
 
-Las vistas son las mismas de antes: `logistica.grupodtodo.com/cliente.html`
-(seguimiento), `/conductor.html` (avanza estados y envía ubicación) y
-`/panel.html` (panel del dueño). La primera vez que alguien consulta la API se
-cargan solos los tres viajes de ejemplo (`TRK-1001`, `TRK-1002`, `TRK-1003`).
+**Requisito:** el sitio tiene que publicarse desde GitHub (Netlify → *Link
+repository*). Subir la carpeta a mano NO instala la función de la API, y sin
+ella el rastreo no funciona.
 
-Crear un viaje real:
+### Configuración (una sola vez)
 
-```bash
-curl -X POST https://logistica.grupodtodo.com/api/viajes \
-  -H "content-type: application/json" -H "x-clave: TU_CLAVE" \
-  -d '{"cliente":"Panadería Luna","origen":"San Salvador","destino":"Ahuachapán","conductor":"Mario Pérez"}'
-```
+En Netlify → *Site configuration → Environment variables*:
 
-Devuelve el código asignado (`TRK-1004`, `TRK-1005`, …) o puedes mandar tu
-propio `"codigo"`. Para volver a los datos de ejemplo:
-`POST /api/semilla` con el mismo encabezado.
+| Variable            | Obligatoria | Para qué                                                            |
+|---------------------|-------------|---------------------------------------------------------------------|
+| `CLAVE_ADMIN`       | Sí          | Contraseña del panel de oficina. Mínimo 12 caracteres; mejor 16+.   |
+| `SECRETO_SESION`    | No          | Firma de las sesiones (32+ caracteres). Si falta, se deriva de la clave. |
+| `UMBRAL_ALERTA_MIN` | No          | Minutos sin cambios para marcar un envío como atascado. Por defecto 60. |
 
-Las rutas de la API están documentadas al inicio de `netlify/functions/api.mjs`.
-Probarla sin Netlify: `node pruebas/api.test.mjs` (usa memoria en vez de Blobs).
+Después de agregarlas, vuelve a publicar (*Deploys → Trigger deploy*).
+Comprobación: `https://logistica.grupodtodo.com/.netlify/functions/api?accion=salud`
+debe responder `{"ok":true,"panel_configurado":true}`.
+
+### Cómo se usa
+
+1. **Oficina** entra a `logistica.grupodtodo.com/panel.html` con la contraseña y
+   registra el envío (cliente, origen, destino, motorista). El panel da:
+   - el **código** del envío (`DT-XXXX-XXXX`) y el enlace para el cliente;
+   - el **enlace privado del motorista**, con botón para mandarlo por WhatsApp.
+2. **Motorista** abre su enlace en el teléfono, marca *Inicio de carga*,
+   *En ruta* y *Llegada al destino*, y comparte su ubicación mientras va en camino.
+3. **Cliente** entra a `logistica.grupodtodo.com/cliente.html` (o al formulario
+   de la portada) con su código y ve el estado, el historial y el mapa.
+
+### Seguridad
+
+- **Códigos aleatorios** de ~40 bits: no se pueden adivinar en orden. Tras 30
+  búsquedas fallidas en 15 minutos, esa IP tiene que esperar.
+- **Datos públicos mínimos**: el cliente ve estado, ruta, historial y solo el
+  primer nombre del motorista. No ve el nombre del cliente ni el teléfono. La
+  ubicación solo se muestra mientras el envío va en camino.
+- **Enlace del motorista**: token aleatorio de 256 bits, guardado solo como
+  hash. Sirve únicamente para su viaje, viaja en el fragmento de la URL (nunca
+  llega a los registros del servidor) y vence al llegar a destino o cuando la
+  oficina genera uno nuevo.
+- **Panel**: contraseña comparada en tiempo constante, 5 intentos fallidos por
+  IP cada 15 minutos, sesión firmada (HMAC) de 12 horas en cookie `HttpOnly`,
+  `Secure` y `SameSite=Strict`, y comprobación de origen contra peticiones de
+  otros sitios. Cambiar `CLAVE_ADMIN` cierra todas las sesiones.
+- **Páginas**: política de seguridad de contenido estricta (solo scripts del
+  propio sitio, Leaflet incluido en `vendor/`), todo dato se muestra como texto
+  y nunca como HTML, y no se pueden incrustar en otros sitios.
+
+Pruebas: `node pruebas/api.test.mjs` (51 casos, incluidos intentos de abuso).
 
 ## Cómo hacer cambios
 

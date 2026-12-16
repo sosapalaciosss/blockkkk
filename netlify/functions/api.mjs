@@ -1,220 +1,401 @@
 /**
- * API de rastreo de Transporte D Todo, como función de Netlify.
- * Es la misma API que tenía server.js (Express + SQLite), pero guardando los
- * viajes en Netlify Blobs, el almacenamiento integrado de Netlify, para que
- * no haga falta un servidor ni una base de datos aparte.
+ * API de rastreo de Transporte D Todo (función de Netlify).
  *
- * Rutas (todas bajo /api):
- *   GET  /salud                     comprobación
- *   GET  /estados                   lista de estados en orden
- *   GET  /viajes                    todos los viajes
- *   POST /viajes                    crear un viaje (clave opcional, ver README)
- *   GET  /panel                     viajes con minutos sin cambio y alertas
- *   GET  /viajes/:idOcodigo         un viaje con su historial
- *   POST /viajes/:idOcodigo/eventos avanzar el estado (vista del conductor)
- *   POST /viajes/:idOcodigo/ubicacion guardar lat/lng del camión
- *   POST /semilla                   volver a cargar los 3 viajes de ejemplo (clave)
+ * Se llama SIEMPRE por la ruta interna de Netlify, que las reglas de dominio
+ * no reescriben:  /.netlify/functions/api?accion=<accion>&...
+ *
+ * Tres niveles de acceso:
+ *   - Público (cualquier persona con el código del envío): solo lectura y solo
+ *     lo mínimo (estado, ruta, historial y ubicación mientras va en camino).
+ *     Los códigos son aleatorios (DT-XXXX-XXXX, ~40 bits): no se pueden adivinar
+ *     en orden, y los intentos fallidos por IP están limitados.
+ *   - Motorista: un enlace privado por viaje (token aleatorio de 256 bits que
+ *     se guarda solo como hash). Sirve únicamente para ese viaje y deja de
+ *     funcionar cuando el viaje llega a destino o el dueño lo regenera.
+ *   - Dueño: contraseña en la variable de entorno CLAVE_ADMIN (mínimo 12
+ *     caracteres). Sesión firmada con HMAC en una cookie HttpOnly, Secure y
+ *     SameSite=Strict, con vencimiento de 12 horas. Intentos limitados por IP.
+ *
+ * Variables de entorno (Netlify → Site configuration → Environment variables):
+ *   CLAVE_ADMIN        obligatoria para el panel del dueño (12+ caracteres)
+ *   SECRETO_SESION     opcional (32+ caracteres); si falta se deriva de CLAVE_ADMIN.
+ *                      Cambiar cualquiera de las dos cierra todas las sesiones.
+ *   UMBRAL_ALERTA_MIN  opcional; minutos sin cambios para marcar un viaje como atascado (60)
+ *
+ * Acciones:
+ *   GET  estados                         lista de estados en orden
+ *   GET  salud                           comprobación (no revela datos)
+ *   GET  rastreo&codigo=DT-...           consulta pública de un envío
+ *   GET  conductor&codigo=...            datos del viaje para el motorista   (Bearer)
+ *   POST conductor-estado&codigo=...     {estado, nota}                       (Bearer)
+ *   POST conductor-ubicacion&codigo=...  {lat, lng, precision}                (Bearer)
+ *   POST login                           {clave}
+ *   POST logout
+ *   GET  sesion
+ *   GET  viajes                          panel del dueño                      (cookie)
+ *   POST crear-viaje                     {cliente, origen, destino, conductor, telefono, nota}
+ *   POST estado&codigo=...               {estado, nota}  el dueño corrige el estado
+ *   POST enlace-conductor&codigo=...     genera un enlace nuevo e invalida el anterior
+ *   POST eliminar&codigo=...
  */
 import { getStore } from '@netlify/blobs';
+import { createHash, createHmac, randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
 
-export const config = { path: ['/api', '/api/*'] };
+export const ESTADOS = ['Pendiente', 'Inicio de carga', 'En ruta', 'Llegada al destino'];
+const ESTADO_FINAL = ESTADOS[ESTADOS.length - 1];
+const ESTADOS_CON_UBICACION = new Set(['Inicio de carga', 'En ruta']);
+const SESION_HORAS = 12;
+const COOKIE = 'dt_admin';
+const ALFABETO = '23456789ABCDEFGHJKMNPQRSTUVWXYZ'; // sin 0/O, 1/I/L
 
-export const TRIP_STATES = ['Pendiente', 'Inicio de carga', 'En ruta', 'Llegada al destino'];
-const UMBRAL_ALERTA_MIN = Number(process.env.UMBRAL_ALERTA_MIN) || 60;
-const CLAVE_ADMIN = process.env.CLAVE_ADMIN || '';
-
-// ---------- Almacenamiento ----------
-// En Netlify usa Blobs. Fuera de Netlify (pruebas locales) usa memoria.
+// ---------------------------------------------------------------- almacén
 const memoria = new Map();
-function crearAlmacen() {
-  try {
-    const store = getStore({ name: 'viajes', consistency: 'strong' });
-    return {
-      async leer(k) { return store.get(k, { type: 'json' }); },
-      async escribir(k, v) { await store.setJSON(k, v); },
-      async claves(prefijo) {
-        const { blobs } = await store.list({ prefix: prefijo });
-        return blobs.map(b => b.key);
-      },
-      async borrar(k) { await store.delete(k); },
-    };
-  } catch (e) {
+function almacen() {
+  // Memoria solo para pruebas locales, nunca en producción.
+  if (process.env.DT_MEMORIA === '1') {
     return {
       async leer(k) { return memoria.has(k) ? JSON.parse(memoria.get(k)) : null; },
       async escribir(k, v) { memoria.set(k, JSON.stringify(v)); },
-      async claves(prefijo) { return [...memoria.keys()].filter(k => k.startsWith(prefijo)); },
+      async claves(p) { return [...memoria.keys()].filter(k => k.startsWith(p)); },
       async borrar(k) { memoria.delete(k); },
     };
   }
+  const store = getStore({ name: 'rastreo', consistency: 'strong' });
+  return {
+    async leer(k) { return store.get(k, { type: 'json' }); },
+    async escribir(k, v) { await store.setJSON(k, v); },
+    async claves(p) { const { blobs } = await store.list({ prefix: p }); return blobs.map(b => b.key); },
+    async borrar(k) { await store.delete(k); },
+  };
 }
+export function _vaciarMemoria() { memoria.clear(); }
 
+// ---------------------------------------------------------------- utilidades
+const sha256 = (t) => createHash('sha256').update(String(t)).digest();
+const sha256hex = (t) => sha256(t).toString('hex');
 const ahora = () => new Date().toISOString();
-const claveViaje = (codigo) => 'viaje/' + String(codigo).trim().toUpperCase();
 
-// ---------- Datos de ejemplo (los mismos de seed.js) ----------
-const EJEMPLOS = [
-  { codigo: 'TRK-1001', cliente: 'Distribuidora El Sol', origen: 'San Salvador', destino: 'Santa Ana', conductor: 'Carlos Mejia',
-    estado_actual: 'En ruta', lat: 13.84, lng: -89.39,
-    eventos: [['Pendiente', 'Viaje creado'], ['Inicio de carga', 'Carga de 200 cajas'], ['En ruta', 'Salida de bodega central']] },
-  { codigo: 'TRK-1002', cliente: 'Ferreteria La Union', origen: 'La Libertad', destino: 'San Miguel', conductor: 'Ana Ramirez',
-    estado_actual: 'Llegada al destino', lat: 13.4833, lng: -88.1833,
-    eventos: [['Pendiente', 'Viaje creado'], ['Inicio de carga', 'Materiales de construccion'], ['En ruta', 'En carretera Panamericana'], ['Llegada al destino', 'Entregado y firmado']] },
-  { codigo: 'TRK-1003', cliente: 'Supermercados Vida', origen: 'Soyapango', destino: 'Sonsonate', conductor: 'Jose Portillo',
-    estado_actual: 'Pendiente', lat: null, lng: null,
-    eventos: [['Pendiente', 'Viaje creado, esperando carga']] },
-];
+const CABECERAS = {
+  'content-type': 'application/json; charset=utf-8',
+  'cache-control': 'no-store',
+  'x-content-type-options': 'nosniff',
+  'referrer-policy': 'no-referrer',
+};
+function json(cuerpo, estado = 200, extra = {}) {
+  return new Response(JSON.stringify(cuerpo), { status: estado, headers: { ...CABECERAS, ...extra } });
+}
+const error = (mensaje, estado, extra) => json({ error: mensaje }, estado, extra);
 
-async function sembrar(almacen) {
-  for (const k of await almacen.claves('viaje/')) await almacen.borrar(k);
-  let id = 0;
-  for (const e of EJEMPLOS) {
-    id += 1;
-    const t = ahora();
-    // TRK-1003 queda "atascado" (3 horas sin cambios) para que el panel muestre una alerta.
-    const actualizado = e.codigo === 'TRK-1003' ? new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString() : t;
-    await almacen.escribir(claveViaje(e.codigo), {
-      id, codigo: e.codigo, cliente: e.cliente, origen: e.origen, destino: e.destino, conductor: e.conductor,
-      estado_actual: e.estado_actual, creado_en: t, actualizado_en: actualizado,
-      lat: e.lat, lng: e.lng, ubicacion_en: e.lat == null ? null : t,
-      eventos: e.eventos.map(([estado, nota], i) => ({ id: i + 1, estado, nota, creado_en: t })),
-    });
+function normalizarCodigo(c) {
+  const t = String(c || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const cuerpo = t.startsWith('DT') ? t.slice(2) : t;
+  if (cuerpo.length !== 8 || [...cuerpo].some(ch => !ALFABETO.includes(ch))) return null;
+  return `DT-${cuerpo.slice(0, 4)}-${cuerpo.slice(4)}`;
+}
+function nuevoCodigo() {
+  let s = '';
+  for (let i = 0; i < 8; i++) s += ALFABETO[randomInt(ALFABETO.length)];
+  return `DT-${s.slice(0, 4)}-${s.slice(4)}`;
+}
+const claveViaje = (codigo) => 'viaje/' + codigo;
+
+function texto(v, max, obligatorio, campo) {
+  if (v === undefined || v === null) v = '';
+  if (typeof v !== 'string') throw new Error(`El campo "${campo}" debe ser texto`);
+  // Quita caracteres de control y espacios repetidos.
+  const t = v.replace(/[\x00-\x1f\x7f\u200b-\u200f\u2028\u2029]/g, ' ').replace(/\s+/g, ' ').trim();
+  if (obligatorio && !t) throw new Error(`Falta el campo "${campo}"`);
+  if (t.length > max) throw new Error(`El campo "${campo}" admite como máximo ${max} caracteres`);
+  return t;
+}
+
+function ipDe(req, context) {
+  return (context && context.ip) || req.headers.get('x-nf-client-connection-ip') || 'desconocida';
+}
+
+/** Cuenta eventos por IP en una ventana. Devuelve true si se superó el máximo. */
+async function excedido(db, tipo, ip, max, ventanaMin) {
+  const k = `limite/${tipo}/${sha256hex(ip).slice(0, 32)}`;
+  const r = await db.leer(k);
+  return !!(r && Date.now() - r.desde < ventanaMin * 60000 && r.n >= max);
+}
+async function sumarIntento(db, tipo, ip, ventanaMin) {
+  const k = `limite/${tipo}/${sha256hex(ip).slice(0, 32)}`;
+  const r = await db.leer(k);
+  const vigente = r && Date.now() - r.desde < ventanaMin * 60000;
+  await db.escribir(k, vigente ? { n: r.n + 1, desde: r.desde } : { n: 1, desde: Date.now() });
+}
+async function limpiarIntentos(db, tipo, ip) {
+  await db.borrar(`limite/${tipo}/${sha256hex(ip).slice(0, 32)}`);
+}
+
+// ---------------------------------------------------------------- sesión del dueño
+function claveAdmin() {
+  const c = process.env.CLAVE_ADMIN || '';
+  return c.length >= 12 ? c : null;
+}
+function secretoSesion() {
+  const s = process.env.SECRETO_SESION || '';
+  if (s.length >= 32) return s;
+  const c = claveAdmin();
+  return c ? createHmac('sha256', c).update('grupo-d-todo/sesion/v1').digest('hex') : null;
+}
+const b64 = (buf) => Buffer.from(buf).toString('base64url');
+
+function firmarSesion() {
+  const datos = b64(JSON.stringify({ r: 'admin', exp: Date.now() + SESION_HORAS * 3600000, n: b64(randomBytes(9)) }));
+  const firma = b64(createHmac('sha256', secretoSesion()).update(datos).digest());
+  return `${datos}.${firma}`;
+}
+function sesionValida(req) {
+  const secreto = secretoSesion();
+  if (!secreto) return false;
+  const cookie = (req.headers.get('cookie') || '').split(/;\s*/).find(c => c.startsWith(COOKIE + '='));
+  if (!cookie) return false;
+  const [datos, firma] = cookie.slice(COOKIE.length + 1).split('.');
+  if (!datos || !firma) return false;
+  const esperada = createHmac('sha256', secreto).update(datos).digest();
+  const recibida = Buffer.from(firma, 'base64url');
+  if (recibida.length !== esperada.length || !timingSafeEqual(recibida, esperada)) return false;
+  try {
+    const p = JSON.parse(Buffer.from(datos, 'base64url').toString());
+    return p.r === 'admin' && typeof p.exp === 'number' && p.exp > Date.now();
+  } catch { return false; }
+}
+function cookieSesion(valor, segundos) {
+  return `${COOKIE}=${valor}; Path=/.netlify/functions; HttpOnly; Secure; SameSite=Strict; Max-Age=${segundos}`;
+}
+
+/** Protección contra peticiones de otros sitios (CSRF) en acciones que cambian datos. */
+function mismoOrigen(req) {
+  const origen = req.headers.get('origin');
+  if (!origen) return req.headers.get('sec-fetch-site') !== 'cross-site';
+  try {
+    const host = req.headers.get('x-forwarded-host') || req.headers.get('host') || new URL(req.url).host;
+    return new URL(origen).host === host;
+  } catch { return false; }
+}
+
+// ---------------------------------------------------------------- conductor
+function tokenConductor(req) {
+  const a = req.headers.get('authorization') || '';
+  return a.startsWith('Bearer ') ? a.slice(7).trim() : '';
+}
+function tokenValido(viaje, token) {
+  if (!viaje || !viaje.token_conductor || !token || token.length > 100) return false;
+  const a = sha256(token), b = Buffer.from(viaje.token_conductor, 'hex');
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+function nuevoToken() { return b64(randomBytes(32)); }
+
+// ---------------------------------------------------------------- vistas
+const primerNombre = (n) => String(n || '').split(' ')[0];
+function vistaPublica(v) {
+  const reciente = v.ubicacion_en && Date.now() - Date.parse(v.ubicacion_en) < 3 * 3600000;
+  return {
+    codigo: v.codigo,
+    estado_actual: v.estado_actual,
+    origen: v.origen,
+    destino: v.destino,
+    conductor: primerNombre(v.conductor),
+    actualizado_en: v.actualizado_en,
+    eventos: v.eventos.map(e => ({ estado: e.estado, nota: e.nota || null, fecha: e.fecha })),
+    ubicacion: ESTADOS_CON_UBICACION.has(v.estado_actual) && reciente && typeof v.lat === 'number'
+      ? { lat: v.lat, lng: v.lng, fecha: v.ubicacion_en } : null,
+  };
+}
+function vistaConductor(v) {
+  return {
+    codigo: v.codigo, cliente: v.cliente, origen: v.origen, destino: v.destino, conductor: v.conductor,
+    estado_actual: v.estado_actual, eventos: v.eventos, ubicacion_en: v.ubicacion_en,
+  };
+}
+function vistaAdmin(v, umbral) {
+  const { token_conductor, ...resto } = v;
+  const minutos = Math.floor((Date.now() - Date.parse(v.actualizado_en)) / 60000);
+  const finalizado = v.estado_actual === ESTADO_FINAL;
+  return { ...resto, minutos_inactivo: minutos, finalizado, alerta: !finalizado && minutos >= umbral };
+}
+
+async function avanzar(db, viaje, estado, nota, por) {
+  if (!ESTADOS.includes(estado)) return error('Estado inválido', 400);
+  if (ESTADOS.indexOf(estado) <= ESTADOS.indexOf(viaje.estado_actual)) {
+    return error(`El viaje ya está en "${viaje.estado_actual}" o más avanzado.`, 409);
   }
-  await almacen.escribir('meta/contador', { ultimo_id: id, ultimo_codigo: 1003 });
+  const t = ahora();
+  viaje.eventos.push({ estado, nota: nota || null, fecha: t, por });
+  viaje.estado_actual = estado;
+  viaje.actualizado_en = t;
+  if (estado === ESTADO_FINAL) viaje.token_conductor = null; // el enlace del motorista deja de servir
+  await db.escribir(claveViaje(viaje.codigo), viaje);
+  return null;
 }
 
-// ---------- Utilidades ----------
-async function todosLosViajes(almacen) {
-  await asegurarSemilla(almacen);
-  const claves = await almacen.claves('viaje/');
-  const viajes = await Promise.all(claves.map(k => almacen.leer(k)));
-  return viajes.filter(Boolean);
-}
-
-async function asegurarSemilla(almacen) {
-  if ((await almacen.claves('viaje/')).length === 0) await sembrar(almacen);
-}
-
-async function obtenerViaje(almacen, idOcodigo) {
-  await asegurarSemilla(almacen);
-  const porCodigo = await almacen.leer(claveViaje(idOcodigo));
-  if (porCodigo) return porCodigo;
-  const n = Number(idOcodigo);
-  if (!Number.isInteger(n)) return null;
-  return (await todosLosViajes(almacen)).find(v => v.id === n) || null;
-}
-
-const sinEventos = ({ eventos, ...resto }) => resto;
-const json = (cuerpo, estado = 200) => new Response(JSON.stringify(cuerpo), {
-  status: estado, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
-});
-const error = (mensaje, estado) => json({ error: mensaje }, estado);
-
-function conClave(req) {
-  if (!CLAVE_ADMIN) return true;
-  return req.headers.get('x-clave') === CLAVE_ADMIN;
-}
-
-async function leerCuerpo(req) {
-  try { return await req.json(); } catch (e) { return {}; }
-}
-
-// ---------- Rutas ----------
-export default async function manejar(req) {
-  const almacen = crearAlmacen();
+// ---------------------------------------------------------------- manejador
+export default async function manejar(req, context) {
   const url = new URL(req.url);
-  const ruta = url.pathname.replace(/^\/\.netlify\/functions\/api/, '').replace(/^\/api/, '').replace(/\/+$/, '') || '/';
-  const partes = ruta.split('/').filter(Boolean);
+  const accion = url.searchParams.get('accion') || url.pathname.split('/').filter(Boolean).pop() || '';
   const metodo = req.method.toUpperCase();
+  const ip = ipDe(req, context);
 
-  if (metodo === 'GET' && ruta === '/salud') {
-    const viajes = await todosLosViajes(almacen);
-    return json({ ok: true, mensaje: 'Servidor en linea', viajes: viajes.length });
-  }
-  if (metodo === 'GET' && ruta === '/estados') return json({ estados: TRIP_STATES });
+  if (metodo === 'OPTIONS') return new Response(null, { status: 204, headers: CABECERAS });
 
-  if (metodo === 'GET' && ruta === '/viajes') {
-    const viajes = (await todosLosViajes(almacen)).sort((a, b) => b.actualizado_en.localeCompare(a.actualizado_en));
-    return json({ viajes: viajes.map(sinEventos) });
-  }
+  let db;
+  try { db = almacen(); } catch (e) { return error('El almacenamiento no está disponible', 503); }
 
-  if (metodo === 'POST' && ruta === '/viajes') {
-    if (!conClave(req)) return error('Clave incorrecta', 401);
-    const c = await leerCuerpo(req);
-    for (const campo of ['cliente', 'origen', 'destino', 'conductor']) {
-      if (!c[campo] || typeof c[campo] !== 'string') return error(`Falta el campo "${campo}"`, 400);
-    }
-    await todosLosViajes(almacen); // asegura la semilla y el contador
-    const meta = (await almacen.leer('meta/contador')) || { ultimo_id: 0, ultimo_codigo: 1000 };
-    meta.ultimo_id += 1; meta.ultimo_codigo += 1;
-    const codigo = (c.codigo && String(c.codigo).trim().toUpperCase()) || `TRK-${meta.ultimo_codigo}`;
-    if (await almacen.leer(claveViaje(codigo))) return error(`Ya existe un viaje con el código ${codigo}`, 409);
-    const t = ahora();
-    const viaje = {
-      id: meta.ultimo_id, codigo, cliente: c.cliente.trim(), origen: c.origen.trim(), destino: c.destino.trim(), conductor: c.conductor.trim(),
-      estado_actual: TRIP_STATES[0], creado_en: t, actualizado_en: t, lat: null, lng: null, ubicacion_en: null,
-      eventos: [{ id: 1, estado: TRIP_STATES[0], nota: (c.nota || 'Viaje creado').trim(), creado_en: t }],
-    };
-    await almacen.escribir(claveViaje(codigo), viaje);
-    await almacen.escribir('meta/contador', meta);
-    return json({ ok: true, viaje: sinEventos(viaje), eventos: viaje.eventos }, 201);
+  let cuerpo = {};
+  if (metodo === 'POST') {
+    const tipo = req.headers.get('content-type') || '';
+    if (!tipo.startsWith('application/json')) return error('Se esperaba JSON', 415);
+    const crudo = await req.text();
+    if (crudo.length > 4000) return error('Petición demasiado grande', 413);
+    try { cuerpo = crudo ? JSON.parse(crudo) : {}; } catch { return error('JSON inválido', 400); }
+    if (!cuerpo || typeof cuerpo !== 'object' || Array.isArray(cuerpo)) return error('JSON inválido', 400);
   }
 
-  if (metodo === 'GET' && ruta === '/panel') {
-    const estadoFinal = TRIP_STATES[TRIP_STATES.length - 1];
-    const viajes = (await todosLosViajes(almacen))
-      .sort((a, b) => a.actualizado_en.localeCompare(b.actualizado_en))
-      .map(v => {
-        const minutos = Math.floor((Date.now() - Date.parse(v.actualizado_en)) / 60000);
-        const finalizado = v.estado_actual === estadoFinal;
-        return { ...sinEventos(v), minutos_inactivo: minutos, finalizado, alerta: !finalizado && minutos >= UMBRAL_ALERTA_MIN };
-      });
-    return json({
-      umbral_min: UMBRAL_ALERTA_MIN,
-      activos: viajes.filter(v => !v.finalizado).length,
-      finalizados: viajes.filter(v => v.finalizado).length,
-      en_alerta: viajes.filter(v => v.alerta).length,
-      viajes,
-    });
-  }
-
-  if (metodo === 'POST' && ruta === '/semilla') {
-    if (!conClave(req)) return error('Clave incorrecta', 401);
-    await sembrar(almacen);
-    return json({ ok: true, mensaje: 'Datos de ejemplo cargados', viajes: EJEMPLOS.length });
-  }
-
-  if (partes[0] === 'viajes' && partes.length >= 2) {
-    let codigoPedido = partes[1];
-    try { codigoPedido = decodeURIComponent(partes[1]); } catch (e) { return error('Código inválido', 400); }
-    const viaje = await obtenerViaje(almacen, codigoPedido);
-    if (!viaje) return error('Viaje no encontrado', 404);
-
-    if (metodo === 'GET' && partes.length === 2) return json({ viaje: sinEventos(viaje), eventos: viaje.eventos });
-
-    if (metodo === 'POST' && partes[2] === 'eventos') {
-      const { estado, nota } = await leerCuerpo(req);
-      if (!estado || !TRIP_STATES.includes(estado)) return error('Estado invalido', 400);
-      const posActual = TRIP_STATES.indexOf(viaje.estado_actual);
-      const posNuevo = TRIP_STATES.indexOf(estado);
-      if (posNuevo <= posActual) return error(`El viaje ya esta en "${viaje.estado_actual}" o mas avanzado.`, 400);
-      const t = ahora();
-      viaje.eventos.push({ id: viaje.eventos.length + 1, estado, nota: (nota || '').trim() || null, creado_en: t });
-      viaje.estado_actual = estado;
-      viaje.actualizado_en = t;
-      await almacen.escribir(claveViaje(viaje.codigo), viaje);
-      return json({ ok: true, viaje: sinEventos(viaje), eventos: viaje.eventos });
+  try {
+    // ------------------------------------------------ públicas
+    if (accion === 'estados' && metodo === 'GET') return json({ estados: ESTADOS });
+    if (accion === 'salud' && metodo === 'GET') {
+      return json({ ok: true, panel_configurado: !!claveAdmin() });
     }
 
-    if (metodo === 'POST' && partes[2] === 'ubicacion') {
-      const { lat, lng } = await leerCuerpo(req);
-      if (typeof lat !== 'number' || typeof lng !== 'number' || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
-        return error('Coordenadas invalidas', 400);
+    if (accion === 'rastreo' && metodo === 'GET') {
+      if (await excedido(db, 'rastreo', ip, 30, 15)) {
+        return error('Demasiados intentos. Espera unos minutos y vuelve a probar.', 429, { 'retry-after': '900' });
       }
-      viaje.lat = lat; viaje.lng = lng; viaje.ubicacion_en = ahora();
-      await almacen.escribir(claveViaje(viaje.codigo), viaje);
-      return json({ ok: true });
+      const codigo = normalizarCodigo(url.searchParams.get('codigo'));
+      const viaje = codigo && await db.leer(claveViaje(codigo));
+      if (!viaje) {
+        await sumarIntento(db, 'rastreo', ip, 15);
+        return error('No encontramos un envío con ese código. Revisa que esté bien escrito.', 404);
+      }
+      return json({ viaje: vistaPublica(viaje), estados: ESTADOS });
     }
-  }
 
-  return error('Ruta no encontrada', 404);
+    // ------------------------------------------------ motorista
+    if (accion.startsWith('conductor')) {
+      if (await excedido(db, 'conductor', ip, 20, 15)) return error('Demasiados intentos. Espera unos minutos.', 429);
+      const codigo = normalizarCodigo(url.searchParams.get('codigo'));
+      const viaje = codigo && await db.leer(claveViaje(codigo));
+      if (!tokenValido(viaje, tokenConductor(req))) {
+        await sumarIntento(db, 'conductor', ip, 15);
+        return error('Este enlace no es válido o ya venció. Pide uno nuevo a la oficina.', 401);
+      }
+      if (accion === 'conductor' && metodo === 'GET') return json({ viaje: vistaConductor(viaje), estados: ESTADOS });
+
+      if (accion === 'conductor-estado' && metodo === 'POST') {
+        const nota = texto(cuerpo.nota, 200, false, 'nota');
+        const fallo = await avanzar(db, viaje, cuerpo.estado, nota, 'conductor');
+        return fallo || json({ ok: true, viaje: vistaConductor(viaje) });
+      }
+
+      if (accion === 'conductor-ubicacion' && metodo === 'POST') {
+        const { lat, lng } = cuerpo;
+        const precision = Number.isFinite(cuerpo.precision) ? Math.round(cuerpo.precision) : null;
+        if (typeof lat !== 'number' || typeof lng !== 'number' || !Number.isFinite(lat) || !Number.isFinite(lng)
+            || lat < -90 || lat > 90 || lng < -180 || lng > 180) return error('Coordenadas inválidas', 400);
+        if (!ESTADOS_CON_UBICACION.has(viaje.estado_actual)) return json({ ok: true, guardada: false });
+        if (viaje.ubicacion_en && Date.now() - Date.parse(viaje.ubicacion_en) < 15000) return json({ ok: true, guardada: false });
+        viaje.lat = Math.round(lat * 1e5) / 1e5;
+        viaje.lng = Math.round(lng * 1e5) / 1e5;
+        viaje.precision = precision;
+        viaje.ubicacion_en = ahora();
+        await db.escribir(claveViaje(viaje.codigo), viaje);
+        return json({ ok: true, guardada: true });
+      }
+      return error('Acción no encontrada', 404);
+    }
+
+    // ------------------------------------------------ dueño
+    if (accion === 'login' && metodo === 'POST') {
+      if (!claveAdmin()) return error('El panel no está configurado: falta la variable CLAVE_ADMIN (12 caracteres o más).', 503);
+      if (!mismoOrigen(req)) return error('Origen no permitido', 403);
+      if (await excedido(db, 'login', ip, 5, 15)) {
+        return error('Demasiados intentos fallidos. Espera 15 minutos.', 429, { 'retry-after': '900' });
+      }
+      const recibida = typeof cuerpo.clave === 'string' ? cuerpo.clave.slice(0, 200) : '';
+      if (!timingSafeEqual(sha256(recibida), sha256(claveAdmin()))) {
+        await sumarIntento(db, 'login', ip, 15);
+        return error('Contraseña incorrecta', 401);
+      }
+      await limpiarIntentos(db, 'login', ip);
+      return json({ ok: true }, 200, { 'set-cookie': cookieSesion(firmarSesion(), SESION_HORAS * 3600) });
+    }
+    if (accion === 'logout' && metodo === 'POST') {
+      return json({ ok: true }, 200, { 'set-cookie': cookieSesion('', 0) });
+    }
+    if (accion === 'sesion' && metodo === 'GET') {
+      return json({ autenticado: sesionValida(req), configurado: !!claveAdmin() });
+    }
+
+    const ACCIONES_ADMIN = new Set(['viajes', 'crear-viaje', 'estado', 'enlace-conductor', 'eliminar']);
+    if (ACCIONES_ADMIN.has(accion)) {
+      if (!sesionValida(req)) return error('Inicia sesión para continuar', 401);
+      if (metodo === 'POST' && !mismoOrigen(req)) return error('Origen no permitido', 403);
+      const umbral = Number(process.env.UMBRAL_ALERTA_MIN) || 60;
+
+      if (accion === 'viajes' && metodo === 'GET') {
+        const claves = await db.claves('viaje/');
+        const viajes = (await Promise.all(claves.map(k => db.leer(k)))).filter(Boolean).map(v => vistaAdmin(v, umbral));
+        viajes.sort((a, b) => (b.alerta - a.alerta) || a.finalizado - b.finalizado || b.actualizado_en.localeCompare(a.actualizado_en));
+        return json({
+          umbral_min: umbral,
+          activos: viajes.filter(v => !v.finalizado).length,
+          finalizados: viajes.filter(v => v.finalizado).length,
+          en_alerta: viajes.filter(v => v.alerta).length,
+          viajes, estados: ESTADOS,
+        });
+      }
+
+      if (accion === 'crear-viaje' && metodo === 'POST') {
+        const datos = {
+          cliente: texto(cuerpo.cliente, 80, true, 'cliente'),
+          origen: texto(cuerpo.origen, 80, true, 'origen'),
+          destino: texto(cuerpo.destino, 80, true, 'destino'),
+          conductor: texto(cuerpo.conductor, 60, true, 'conductor'),
+          telefono: texto(cuerpo.telefono, 20, false, 'telefono').replace(/[^\d+ -]/g, ''),
+          nota: texto(cuerpo.nota, 200, false, 'nota'),
+        };
+        let codigo;
+        for (let i = 0; i < 6; i++) { codigo = nuevoCodigo(); if (!(await db.leer(claveViaje(codigo)))) break; }
+        const token = nuevoToken(), t = ahora();
+        const viaje = {
+          codigo, ...datos, estado_actual: ESTADOS[0], creado_en: t, actualizado_en: t,
+          lat: null, lng: null, precision: null, ubicacion_en: null,
+          token_conductor: sha256hex(token),
+          eventos: [{ estado: ESTADOS[0], nota: datos.nota || 'Viaje registrado', fecha: t, por: 'oficina' }],
+        };
+        await db.escribir(claveViaje(codigo), viaje);
+        return json({ ok: true, viaje: vistaAdmin(viaje, umbral), token_conductor: token }, 201);
+      }
+
+      const codigo = normalizarCodigo(url.searchParams.get('codigo'));
+      const viaje = codigo && await db.leer(claveViaje(codigo));
+      if (!viaje) return error('Viaje no encontrado', 404);
+
+      if (accion === 'estado' && metodo === 'POST') {
+        const nota = texto(cuerpo.nota, 200, false, 'nota');
+        const fallo = await avanzar(db, viaje, cuerpo.estado, nota, 'oficina');
+        return fallo || json({ ok: true, viaje: vistaAdmin(viaje, umbral) });
+      }
+      if (accion === 'enlace-conductor' && metodo === 'POST') {
+        if (viaje.estado_actual === ESTADO_FINAL) return error('El viaje ya terminó', 409);
+        const token = nuevoToken();
+        viaje.token_conductor = sha256hex(token);
+        await db.escribir(claveViaje(viaje.codigo), viaje);
+        return json({ ok: true, codigo: viaje.codigo, token_conductor: token });
+      }
+      if (accion === 'eliminar' && metodo === 'POST') {
+        await db.borrar(claveViaje(viaje.codigo));
+        return json({ ok: true });
+      }
+    }
+
+    return error('Acción no encontrada', 404);
+  } catch (e) {
+    if (e instanceof Error && /^(Falta|El campo)/.test(e.message)) return error(e.message, 400);
+    console.error('[api]', e);
+    return error('Error interno. Intenta de nuevo.', 500);
+  }
 }
