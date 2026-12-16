@@ -4,7 +4,10 @@
   'use strict';
   var el = DT.el;
   var $ = function (id) { return document.getElementById(id); };
-  var estados = [], temporizador = null;
+  var estados = [], dispositivos = [], temporizador = null;
+  var URL_GPS = new URL('/.netlify/functions/traccar', location.origin).href;
+  var APP_ANDROID = 'https://play.google.com/store/apps/details?id=org.traccar.client';
+  var APP_IPHONE = 'https://apps.apple.com/app/traccar-client/id843156974';
 
   function pagina(ruta) { return new URL(ruta, location.href).href; }
   function enlaceCliente(codigo) { return pagina('cliente.html?codigo=' + encodeURIComponent(codigo)); }
@@ -71,7 +74,9 @@
     try {
       var d = await DT.llamar('viajes');
       estados = d.estados;
+      dispositivos = d.dispositivos || [];
       pintar(d);
+      pintarDispositivos();
       DT.mostrarAviso($('aviso-panel'), '', '');
     } catch (e) {
       if (e.estado === 401) return sinSesion();
@@ -111,6 +116,15 @@
         el('button', { class: 'btn btn-azul', type: 'button', onclick: function (ev) { cambiarEstado(v.codigo, selector.value, ev.target); } }, 'Actualizar'),
         el('button', { class: 'btn btn-linea', type: 'button', onclick: function (ev) { nuevoEnlace(v, ev.target); } }, 'Enlace motorista'));
     }
+    if (opciones.length && dispositivos.length) {
+      var selApp = el('select', { 'aria-label': 'App de GPS para ' + v.codigo },
+        el('option', { value: '', text: 'Sin app' }),
+        dispositivos.map(function (d) { return el('option', { value: d.ref, text: 'App: ' + d.nombre, selected: d.ref === v.dispositivo }); }));
+      selApp.addEventListener('change', function () {
+        accion('asignar-dispositivo', v.codigo, { dispositivo: selApp.value }, selApp).then(function (r) { if (r) cargar(); });
+      });
+      acciones.append(selApp);
+    }
     var eliminar = el('button', { class: 'btn btn-peligro', type: 'button' }, 'Eliminar');
     eliminar.addEventListener('click', function () { confirmarEliminar(v.codigo, eliminar); });
     acciones.append(eliminar);
@@ -119,7 +133,9 @@
       el('td', { class: 'cod', 'data-label': 'Código' }, el('a', { class: 'codlink', href: enlaceCliente(v.codigo), target: '_blank', rel: 'noopener', text: v.codigo })),
       el('td', { 'data-label': 'Cliente', text: v.cliente }),
       el('td', { 'data-label': 'Ruta', text: v.origen + ' → ' + v.destino }),
-      el('td', { 'data-label': 'Motorista', text: v.conductor }),
+      el('td', { 'data-label': 'Motorista' }, el('div', null, v.conductor,
+        v.dispositivo_nombre ? el('span', { class: 'pill', style: 'margin-left:6px', text: 'App' }) : null,
+        !v.finalizado && v.ultima_senal ? el('div', { class: 'ayuda', style: 'margin-top:2px', text: 'Señal ' + DT.hace(v.ultima_senal) }) : null)),
       el('td', { 'data-label': 'Estado' }, el('span', { class: 'pill' + (v.finalizado ? ' fin' : ''), text: v.estado_actual })),
       el('td', { 'data-label': 'Sin cambios' }, v.finalizado ? '—' : v.alerta ? el('span', { class: 'pill alerta', text: 'Atascado ' + tiempo(v.minutos_inactivo) }) : tiempo(v.minutos_inactivo)),
       el('td', { 'data-label': 'Acciones' }, acciones));
@@ -171,7 +187,7 @@
     var msgCliente = 'Hola, le saluda Transporte D Todo. Su envío ' + v.codigo + ' (' + v.origen + ' → ' + v.destino +
       ') ya está registrado. Puede seguirlo aquí: ' + urlCliente;
     var msgConductor = 'Viaje ' + v.codigo + ' (' + v.origen + ' → ' + v.destino + '). Abre este enlace para marcar avances y compartir tu ubicación: ' + urlConductor;
-    $('creado').replaceChildren(
+    DT.poner($('creado'),
       el('div', { class: 'aviso ok' }, soloConductor ? 'Nuevo enlace para el motorista de ' + v.codigo + '. El anterior ya no funciona.' : 'Envío registrado.'),
       soloConductor ? null : el('div', { style: 'margin-top:14px' }, el('div', { class: 'r-codigo', text: 'CÓDIGO DEL ENVÍO' }), el('div', { class: 'codigo-grande', text: v.codigo })),
       soloConductor ? null : filaEnlace('Enlace para el cliente', urlCliente, whatsapp(v.telefono, msgCliente)),
@@ -185,7 +201,7 @@
     ev.preventDefault();
     var f = ev.target, boton = f.querySelector('button');
     var cuerpo = {};
-    ['cliente', 'telefono', 'origen', 'destino', 'conductor', 'nota'].forEach(function (k) { cuerpo[k] = f.elements[k].value; });
+    ['cliente', 'telefono', 'origen', 'destino', 'conductor', 'nota', 'dispositivo'].forEach(function (k) { cuerpo[k] = f.elements[k].value; });
     var falta = ['cliente', 'origen', 'destino', 'conductor'].filter(function (k) { return !cuerpo[k].trim(); });
     if (falta.length) { DT.mostrarAviso($('aviso-viaje'), 'error', 'Completa: ' + falta.join(', ') + '.'); return; }
     DT.mostrarAviso($('aviso-viaje'), '', '');
@@ -198,6 +214,72 @@
     } catch (e) {
       if (e.estado === 401) sinSesion(); else DT.mostrarAviso($('aviso-viaje'), 'error', e.message);
     } finally { boton.disabled = false; }
+  });
+
+  // ------------------------------------------------ motoristas con la app de GPS
+  function pintarDispositivos() {
+    var sel = $('v-dispositivo'), elegido = sel.value;
+    DT.poner(sel, el('option', { value: '', text: 'Sin app: comparte desde su enlace' }),
+      dispositivos.map(function (d) { return el('option', { value: d.ref, text: d.nombre, selected: d.ref === elegido }); }));
+    DT.poner($('lista-app'), dispositivos.length
+      ? el('div', { class: 'tabla-wrap', style: 'margin-top:8px' }, el('table', null,
+          el('thead', null, el('tr', null, el('th', { text: 'Motorista' }), el('th', { text: 'Última señal' }), el('th', { text: 'Acciones' }))),
+          el('tbody', null, dispositivos.map(filaDispositivo))))
+      : el('p', { class: 'ayuda', text: 'Todavía no hay motoristas con la app.' }));
+  }
+
+  function filaDispositivo(d) {
+    var borrar = el('button', { class: 'btn btn-peligro', type: 'button' }, 'Eliminar');
+    borrar.addEventListener('click', function () {
+      if (!borrar.classList.contains('confirmar')) {
+        borrar.classList.add('confirmar'); borrar.textContent = '¿Eliminar a ' + d.nombre + '?';
+        setTimeout(function () { borrar.classList.remove('confirmar'); borrar.textContent = 'Eliminar'; }, 4000);
+        return;
+      }
+      borrar.disabled = true;
+      DT.llamar('eliminar-dispositivo', { metodo: 'POST', cuerpo: {}, params: { ref: d.ref } })
+        .then(function () { cargar(); })
+        .catch(function (e) { if (e.estado === 401) sinSesion(); else DT.mostrarAviso($('aviso-app'), 'error', e.message); borrar.disabled = false; });
+    });
+    return el('tr', null,
+      el('td', { 'data-label': 'Motorista', text: d.nombre }),
+      el('td', { 'data-label': 'Última señal', text: d.recibido_en ? DT.hace(d.recibido_en) : 'Sin señal todavía' }),
+      el('td', { 'data-label': 'Acciones' }, el('div', { class: 'mini' }, borrar)));
+  }
+
+  function mostrarConfigApp(d, identificador) {
+    var msg = 'Hola ' + d.nombre + '. Para que el cliente vea el camión aunque el teléfono esté bloqueado:\n' +
+      '1. Instala la app gratis "Traccar Client":\n   Android: ' + APP_ANDROID + '\n   iPhone: ' + APP_IPHONE + '\n' +
+      '2. En la configuración de la app pon:\n   Identificador del dispositivo: ' + identificador + '\n   Dirección del servidor: ' + URL_GPS + '\n' +
+      '3. Dale permiso de ubicación "Siempre" y enciende el servicio al empezar tu jornada.\n' +
+      'Este identificador es personal: no lo compartas.';
+    DT.poner($('creado-app'),
+      el('div', { class: 'aviso ok', text: d.nombre + ' quedó registrado. Configura su teléfono con estos datos.' }),
+      filaEnlace('Identificador del dispositivo', identificador, 'https://wa.me/?text=' + encodeURIComponent(msg)),
+      filaEnlace('Dirección del servidor', URL_GPS, 'https://wa.me/?text=' + encodeURIComponent(msg)),
+      el('p', { class: 'ayuda', text: 'El identificador funciona como una contraseña y solo se muestra ahora. Si se pierde, elimina al motorista y regístralo de nuevo.' }));
+    $('creado-app').hidden = false;
+  }
+
+  $('form-app').addEventListener('submit', async function (ev) {
+    ev.preventDefault();
+    var nombre = $('a-nombre').value.trim(), boton = ev.target.querySelector('button');
+    if (!nombre) { DT.mostrarAviso($('aviso-app'), 'error', 'Escribe el nombre del motorista.'); return; }
+    DT.mostrarAviso($('aviso-app'), '', '');
+    boton.disabled = true;
+    try {
+      var r = await DT.llamar('crear-dispositivo', { metodo: 'POST', cuerpo: { nombre: nombre } });
+      $('a-nombre').value = '';
+      mostrarConfigApp(r.dispositivo, r.identificador);
+      cargar();
+    } catch (e) {
+      if (e.estado === 401) sinSesion(); else DT.mostrarAviso($('aviso-app'), 'error', e.message);
+    } finally { boton.disabled = false; }
+  });
+
+  $('v-dispositivo').addEventListener('change', function () {
+    var d = dispositivos.find(function (x) { return x.ref === $('v-dispositivo').value; });
+    if (d && !$('v-conductor').value.trim()) $('v-conductor').value = d.nombre;
   });
 
   iniciar();

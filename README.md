@@ -80,6 +80,34 @@ debe responder `{"ok":true,"panel_configurado":true}`.
 3. **Cliente** entra a `logistica.grupodtodo.com/cliente.html` (o al formulario
    de la portada) con su código y ve el estado, el historial y el mapa.
 
+### GPS en segundo plano con la app gratuita Traccar Client
+
+La página del motorista solo envía la ubicación mientras está abierta en
+pantalla. Para que la envíe aunque el teléfono esté bloqueado, cada motorista
+usa la app gratuita **Traccar Client** ([Android](https://play.google.com/store/apps/details?id=org.traccar.client),
+[iPhone](https://apps.apple.com/app/traccar-client/id843156974)), conectada a esta plataforma:
+
+1. En el panel, sección *Motoristas con la app de GPS*, escribe su nombre y pulsa
+   *Agregar motorista*. El panel muestra su **identificador** (solo esa vez) y la
+   **dirección del servidor**, con botón para mandarle todo por WhatsApp.
+2. En el teléfono del motorista: instala la app y en su configuración pega el
+   identificador en *Identificador del dispositivo* (Device identifier) y la
+   dirección en *URL del servidor* (Server URL). Los nombres pueden variar un
+   poco según la versión de la app.
+3. Permisos: ubicación **"Siempre"** y precisa. En Android, además, quita la app
+   de la optimización de batería. Enciende el servicio al empezar la jornada.
+4. Al registrar cada envío, elige al motorista en *GPS con la app*. También se
+   puede asignar o quitar después desde la tabla.
+
+El motorista sigue marcando los avances (*Inicio de carga*, *En ruta*,
+*Llegada*) desde su enlace, o la oficina los marca desde el panel. La app solo
+envía la posición. El cliente ve la posición más reciente entre la app y la
+página, y solo mientras el envío va en camino.
+
+Dirección del servidor: `https://logistica.grupodtodo.com/.netlify/functions/traccar`.
+Acepta los dos formatos de la app (JSON y parámetros), igual que el servidor
+oficial de Traccar.
+
 ### Seguridad
 
 - **Códigos aleatorios** de ~40 bits: no se pueden adivinar en orden. Tras 30
@@ -95,11 +123,14 @@ debe responder `{"ok":true,"panel_configurado":true}`.
   IP cada 15 minutos, sesión firmada (HMAC) de 12 horas en cookie `HttpOnly`,
   `Secure` y `SameSite=Strict`, y comprobación de origen contra peticiones de
   otros sitios. Cambiar `CLAVE_ADMIN` cierra todas las sesiones.
+- **App de GPS**: identificador secreto de ~119 bits por motorista, guardado
+  solo como hash; tras 30 identificadores falsos en 15 minutos, esa IP espera.
+  Eliminar al motorista en el panel anula su identificador al instante.
 - **Páginas**: política de seguridad de contenido estricta (solo scripts del
   propio sitio, Leaflet incluido en `vendor/`), todo dato se muestra como texto
   y nunca como HTML, y no se pueden incrustar en otros sitios.
 
-Pruebas: `node pruebas/api.test.mjs` (51 casos, incluidos intentos de abuso).
+Pruebas: `node pruebas/api.test.mjs` (73 casos, incluidos intentos de abuso y los formatos oficiales de Traccar).
 
 ## Cómo hacer cambios
 

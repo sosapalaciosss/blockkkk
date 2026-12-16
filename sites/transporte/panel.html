@@ -46,11 +46,24 @@
             <div><label for="v-destino">Destino</label><input id="v-destino" name="destino" required maxlength="80" placeholder="Santa Ana" autocomplete="off"></div>
             <div><label for="v-conductor">Motorista</label><input id="v-conductor" name="conductor" required maxlength="60" autocomplete="off"></div>
             <div><label for="v-nota">Nota para el cliente (opcional)</label><input id="v-nota" name="nota" maxlength="200" placeholder="Carga de 200 cajas" autocomplete="off"></div>
+            <div><label for="v-dispositivo">GPS con la app (opcional)</label><select id="v-dispositivo" name="dispositivo"><option value="">Sin app: comparte desde su enlace</option></select></div>
           </div>
           <div class="acciones"><button class="btn btn-azul" type="submit">Registrar envío</button></div>
         </form>
         <div id="aviso-viaje" class="aviso" role="alert" hidden></div>
         <div id="creado" class="creado" hidden></div>
+      </section>
+
+      <section class="card" aria-labelledby="t-app">
+        <h2 id="t-app">Motoristas con la app de GPS</h2>
+        <p class="sub" style="margin-bottom:6px">Con la app gratuita Traccar Client el teléfono envía la ubicación aunque esté bloqueado. Registra a cada motorista una vez y configura su teléfono con los datos que aparecen aquí.</p>
+        <div id="lista-app"></div>
+        <form id="form-app" class="buscador" style="margin-top:14px" novalidate>
+          <input id="a-nombre" name="nombre" maxlength="60" placeholder="Nombre del motorista" aria-label="Nombre del motorista" autocomplete="off" style="text-transform:none;letter-spacing:0">
+          <button class="btn btn-azul" type="submit">Agregar motorista</button>
+        </form>
+        <div id="aviso-app" class="aviso" role="alert" hidden></div>
+        <div id="creado-app" class="creado" hidden></div>
       </section>
 
       <div class="tabla-wrap">

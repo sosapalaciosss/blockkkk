@@ -37,6 +37,15 @@
  *   POST estado&codigo=...               {estado, nota}  el dueño corrige el estado
  *   POST enlace-conductor&codigo=...     genera un enlace nuevo e invalida el anterior
  *   POST eliminar&codigo=...
+ *   GET  dispositivos                    motoristas con la app Traccar Client
+ *   POST crear-dispositivo               {nombre}  devuelve el identificador UNA sola vez
+ *   POST eliminar-dispositivo&ref=...
+ *   POST asignar-dispositivo&codigo=...  {dispositivo: ref | ""}
+ *
+ * GPS en segundo plano (gratis): app Traccar Client (Android / iPhone).
+ *   El motorista pone en la app la dirección /.netlify/functions/traccar y el
+ *   identificador secreto que da el panel. La app envía la posición aunque el
+ *   teléfono esté bloqueado. Ver recibirPosicion() más abajo.
  */
 import { getStore } from '@netlify/blobs';
 import { createHash, createHmac, randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
@@ -188,10 +197,118 @@ function tokenValido(viaje, token) {
 }
 function nuevoToken() { return b64(randomBytes(32)); }
 
+// ---------------------------------------------------------------- app Traccar Client
+// Cada motorista con la app tiene un identificador secreto de ~119 bits. Se guarda
+// solo su hash; la referencia pública (ref) es el inicio de ese hash.
+const refDe = (id) => sha256hex(id).slice(0, 16);
+const claveDispositivo = (ref) => 'dispositivo/' + ref;
+function nuevoIdentificador() {
+  let s = 'DT';
+  for (let i = 0; i < 24; i++) s += ALFABETO[randomInt(ALFABETO.length)];
+  return s;
+}
+async function dispositivoPorId(db, id) {
+  if (typeof id !== 'string' || id.length < 10 || id.length > 64) return null;
+  const d = await db.leer(claveDispositivo(refDe(id)));
+  if (!d) return null;
+  const a = sha256(id), b = Buffer.from(d.hash, 'hex');
+  return a.length === b.length && timingSafeEqual(a, b) ? d : null;
+}
+const vistaDispositivo = (d) => ({ ref: d.ref, nombre: d.nombre, creado_en: d.creado_en, recibido_en: d.recibido_en || null, fecha: d.fecha || null });
+
+function fechaPosicion(valor) {
+  if (valor === undefined || valor === null || valor === '') return null;
+  const n = Number(valor);
+  let t;
+  if (Number.isFinite(n)) t = n < 2147483647 ? n * 1000 : n;           // segundos o milisegundos
+  else t = Date.parse(String(valor).includes('T') ? valor : String(valor).replace(' ', 'T') + 'Z');
+  return Number.isFinite(t) ? t : null;
+}
+
+/** Ubicación más reciente para un viaje: la del enlace web o la de la app, la que sea más nueva
+ *  y recibida después de crear el viaje. */
+function ubicacionDe(viaje, dev) {
+  const opciones = [];
+  if (typeof viaje.lat === 'number' && viaje.ubicacion_en) opciones.push({ lat: viaje.lat, lng: viaje.lng, fecha: viaje.ubicacion_en });
+  // Se filtra por la hora en que el servidor la recibió: no depende del reloj del teléfono.
+  if (dev && typeof dev.lat === 'number' && dev.recibido_en && dev.recibido_en >= viaje.creado_en) opciones.push({ lat: dev.lat, lng: dev.lng, fecha: dev.fecha });
+  opciones.sort((a, b) => b.fecha.localeCompare(a.fecha));
+  return opciones[0] || null;
+}
+async function dispositivoDeViaje(db, viaje) {
+  return viaje && viaje.dispositivo ? db.leer(claveDispositivo(viaje.dispositivo)) : null;
+}
+
+/**
+ * Receptor del protocolo OsmAnd que usa Traccar Client, con los mismos formatos
+ * que el servidor oficial de Traccar:
+ *   - JSON (content-type application/json): {device_id, location: {timestamp, coords: {latitude, longitude, accuracy}}}
+ *   - Parámetros en la URL o en el cuerpo: id|deviceid, lat + lon (o location=lat,lon), timestamp, accuracy
+ * Responde 200 si acepta, 404 (JSON) o 400 (parámetros) si el identificador no existe.
+ */
+export async function recibirPosicion(req, context) {
+  const vacia = (estado) => new Response(null, { status: estado, headers: { 'cache-control': 'no-store' } });
+  const metodo = req.method.toUpperCase();
+  if (metodo !== 'GET' && metodo !== 'POST') return vacia(405);
+  let db;
+  try { db = almacen(); } catch { return vacia(503); }
+  const ip = ipDe(req, context);
+  if (await excedido(db, 'gps', ip, 30, 15)) return vacia(429);
+
+  const url = new URL(req.url);
+  const tipo = req.headers.get('content-type') || '';
+  const crudo = metodo === 'POST' ? await req.text() : '';
+  if (crudo.length > 20000) return vacia(413);
+  const esJson = tipo.startsWith('application/json');
+
+  let id, lat, lng, precision, momento;
+  try {
+    if (esJson) {
+      const raiz = JSON.parse(crudo || '{}');
+      id = raiz && raiz.device_id;
+      let loc = raiz && raiz.location;
+      if (Array.isArray(loc)) loc = loc[loc.length - 1];
+      const c = loc && loc.coords;
+      if (c) { lat = c.latitude; lng = c.longitude; precision = c.accuracy; }
+      momento = fechaPosicion(loc && loc.timestamp);
+    } else {
+      let p = url.searchParams;
+      if (!p.has('id') && !p.has('deviceid') && crudo) p = new URLSearchParams(crudo);
+      id = p.get('id') || p.get('deviceid');
+      if (p.has('lat') && p.has('lon')) { lat = parseFloat(p.get('lat')); lng = parseFloat(p.get('lon')); }
+      else if (p.has('location')) { const [a, b] = p.get('location').split(','); lat = parseFloat(a); lng = parseFloat(b); }
+      precision = p.has('accuracy') ? parseFloat(p.get('accuracy')) : null;
+      momento = fechaPosicion(p.get('timestamp'));
+    }
+  } catch { return vacia(400); }
+
+  const dev = await dispositivoPorId(db, typeof id === 'string' ? id.trim() : '');
+  if (!dev) { await sumarIntento(db, 'gps', ip, 15); return vacia(esJson ? 404 : 400); }
+
+  const valida = typeof lat === 'number' && typeof lng === 'number' && Number.isFinite(lat) && Number.isFinite(lng)
+    && lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180 && !(lat === 0 && lng === 0);
+  if (!valida) return vacia(200); // latido sin coordenadas: se acepta y no se guarda
+
+  const ahoraMs = Date.now();
+  if (!momento || momento > ahoraMs + 5 * 60000) momento = ahoraMs;
+  const fecha = new Date(momento).toISOString();
+  if (dev.fecha && fecha <= dev.fecha) return vacia(200);                        // posición vieja o repetida
+  if (dev.recibido_en && ahoraMs - Date.parse(dev.recibido_en) < 10000) return vacia(200); // máx. una cada 10 s
+
+  dev.lat = Math.round(lat * 1e5) / 1e5;
+  dev.lng = Math.round(lng * 1e5) / 1e5;
+  dev.precision = Number.isFinite(precision) ? Math.round(precision) : null;
+  dev.fecha = fecha;
+  dev.recibido_en = new Date(ahoraMs).toISOString();
+  await db.escribir(claveDispositivo(dev.ref), dev);
+  return vacia(200);
+}
+
 // ---------------------------------------------------------------- vistas
 const primerNombre = (n) => String(n || '').split(' ')[0];
-function vistaPublica(v) {
-  const reciente = v.ubicacion_en && Date.now() - Date.parse(v.ubicacion_en) < 3 * 3600000;
+function vistaPublica(v, dev) {
+  const u = ubicacionDe(v, dev);
+  const reciente = u && Date.now() - Date.parse(u.fecha) < 3 * 3600000;
   return {
     codigo: v.codigo,
     estado_actual: v.estado_actual,
@@ -200,21 +317,23 @@ function vistaPublica(v) {
     conductor: primerNombre(v.conductor),
     actualizado_en: v.actualizado_en,
     eventos: v.eventos.map(e => ({ estado: e.estado, nota: e.nota || null, fecha: e.fecha })),
-    ubicacion: ESTADOS_CON_UBICACION.has(v.estado_actual) && reciente && typeof v.lat === 'number'
-      ? { lat: v.lat, lng: v.lng, fecha: v.ubicacion_en } : null,
+    ubicacion: ESTADOS_CON_UBICACION.has(v.estado_actual) && reciente ? u : null,
   };
 }
-function vistaConductor(v) {
+function vistaConductor(v, dev) {
   return {
     codigo: v.codigo, cliente: v.cliente, origen: v.origen, destino: v.destino, conductor: v.conductor,
     estado_actual: v.estado_actual, eventos: v.eventos, ubicacion_en: v.ubicacion_en,
+    usa_app: !!dev, app_recibido_en: dev ? dev.recibido_en || null : null,
   };
 }
-function vistaAdmin(v, umbral) {
+function vistaAdmin(v, umbral, dev) {
   const { token_conductor, ...resto } = v;
   const minutos = Math.floor((Date.now() - Date.parse(v.actualizado_en)) / 60000);
   const finalizado = v.estado_actual === ESTADO_FINAL;
-  return { ...resto, minutos_inactivo: minutos, finalizado, alerta: !finalizado && minutos >= umbral };
+  const u = ubicacionDe(v, dev);
+  return { ...resto, minutos_inactivo: minutos, finalizado, alerta: !finalizado && minutos >= umbral,
+    ultima_senal: u ? u.fecha : null, dispositivo_nombre: dev ? dev.nombre : null };
 }
 
 async function avanzar(db, viaje, estado, nota, por) {
@@ -270,7 +389,7 @@ export default async function manejar(req, context) {
         await sumarIntento(db, 'rastreo', ip, 15);
         return error('No encontramos un envío con ese código. Revisa que esté bien escrito.', 404);
       }
-      return json({ viaje: vistaPublica(viaje), estados: ESTADOS });
+      return json({ viaje: vistaPublica(viaje, await dispositivoDeViaje(db, viaje)), estados: ESTADOS });
     }
 
     // ------------------------------------------------ motorista
@@ -282,12 +401,14 @@ export default async function manejar(req, context) {
         await sumarIntento(db, 'conductor', ip, 15);
         return error('Este enlace no es válido o ya venció. Pide uno nuevo a la oficina.', 401);
       }
-      if (accion === 'conductor' && metodo === 'GET') return json({ viaje: vistaConductor(viaje), estados: ESTADOS });
+      if (accion === 'conductor' && metodo === 'GET') {
+        return json({ viaje: vistaConductor(viaje, await dispositivoDeViaje(db, viaje)), estados: ESTADOS });
+      }
 
       if (accion === 'conductor-estado' && metodo === 'POST') {
         const nota = texto(cuerpo.nota, 200, false, 'nota');
         const fallo = await avanzar(db, viaje, cuerpo.estado, nota, 'conductor');
-        return fallo || json({ ok: true, viaje: vistaConductor(viaje) });
+        return fallo || json({ ok: true, viaje: vistaConductor(viaje, await dispositivoDeViaje(db, viaje)) });
       }
 
       if (accion === 'conductor-ubicacion' && metodo === 'POST') {
@@ -329,15 +450,19 @@ export default async function manejar(req, context) {
       return json({ autenticado: sesionValida(req), configurado: !!claveAdmin() });
     }
 
-    const ACCIONES_ADMIN = new Set(['viajes', 'crear-viaje', 'estado', 'enlace-conductor', 'eliminar']);
+    const ACCIONES_ADMIN = new Set(['viajes', 'crear-viaje', 'estado', 'enlace-conductor', 'eliminar',
+      'dispositivos', 'crear-dispositivo', 'eliminar-dispositivo', 'asignar-dispositivo']);
     if (ACCIONES_ADMIN.has(accion)) {
       if (!sesionValida(req)) return error('Inicia sesión para continuar', 401);
       if (metodo === 'POST' && !mismoOrigen(req)) return error('Origen no permitido', 403);
       const umbral = Number(process.env.UMBRAL_ALERTA_MIN) || 60;
 
       if (accion === 'viajes' && metodo === 'GET') {
+        const devs = new Map();
+        for (const d of (await Promise.all((await db.claves('dispositivo/')).map(k => db.leer(k)))).filter(Boolean)) devs.set(d.ref, d);
         const claves = await db.claves('viaje/');
-        const viajes = (await Promise.all(claves.map(k => db.leer(k)))).filter(Boolean).map(v => vistaAdmin(v, umbral));
+        const viajes = (await Promise.all(claves.map(k => db.leer(k)))).filter(Boolean)
+          .map(v => vistaAdmin(v, umbral, v.dispositivo ? devs.get(v.dispositivo) : null));
         viajes.sort((a, b) => (b.alerta - a.alerta) || a.finalizado - b.finalizado || b.actualizado_en.localeCompare(a.actualizado_en));
         return json({
           umbral_min: umbral,
@@ -345,7 +470,26 @@ export default async function manejar(req, context) {
           finalizados: viajes.filter(v => v.finalizado).length,
           en_alerta: viajes.filter(v => v.alerta).length,
           viajes, estados: ESTADOS,
+          dispositivos: [...devs.values()].map(vistaDispositivo).sort((a, b) => a.nombre.localeCompare(b.nombre)),
         });
+      }
+
+      if (accion === 'dispositivos' && metodo === 'GET') {
+        const devs = (await Promise.all((await db.claves('dispositivo/')).map(k => db.leer(k)))).filter(Boolean);
+        return json({ dispositivos: devs.map(vistaDispositivo).sort((a, b) => a.nombre.localeCompare(b.nombre)) });
+      }
+      if (accion === 'crear-dispositivo' && metodo === 'POST') {
+        const nombre = texto(cuerpo.nombre, 60, true, 'nombre');
+        const id = nuevoIdentificador(), ref = refDe(id);
+        const dev = { ref, hash: sha256hex(id), nombre, creado_en: ahora(), lat: null, lng: null, precision: null, fecha: null, recibido_en: null };
+        await db.escribir(claveDispositivo(ref), dev);
+        return json({ ok: true, dispositivo: vistaDispositivo(dev), identificador: id }, 201);
+      }
+      if (accion === 'eliminar-dispositivo' && metodo === 'POST') {
+        const ref = String(url.searchParams.get('ref') || '');
+        if (!/^[0-9a-f]{16}$/.test(ref) || !(await db.leer(claveDispositivo(ref)))) return error('Motorista no encontrado', 404);
+        await db.borrar(claveDispositivo(ref));
+        return json({ ok: true });
       }
 
       if (accion === 'crear-viaje' && metodo === 'POST') {
@@ -356,7 +500,13 @@ export default async function manejar(req, context) {
           conductor: texto(cuerpo.conductor, 60, true, 'conductor'),
           telefono: texto(cuerpo.telefono, 20, false, 'telefono').replace(/[^\d+ -]/g, ''),
           nota: texto(cuerpo.nota, 200, false, 'nota'),
+          dispositivo: null,
         };
+        if (cuerpo.dispositivo) {
+          const ref = String(cuerpo.dispositivo);
+          if (!/^[0-9a-f]{16}$/.test(ref) || !(await db.leer(claveDispositivo(ref)))) return error('El motorista con app elegido no existe', 400);
+          datos.dispositivo = ref;
+        }
         let codigo;
         for (let i = 0; i < 6; i++) { codigo = nuevoCodigo(); if (!(await db.leer(claveViaje(codigo)))) break; }
         const token = nuevoToken(), t = ahora();
@@ -367,7 +517,8 @@ export default async function manejar(req, context) {
           eventos: [{ estado: ESTADOS[0], nota: datos.nota || 'Viaje registrado', fecha: t, por: 'oficina' }],
         };
         await db.escribir(claveViaje(codigo), viaje);
-        return json({ ok: true, viaje: vistaAdmin(viaje, umbral), token_conductor: token }, 201);
+        const dev = await dispositivoDeViaje(db, viaje);
+        return json({ ok: true, viaje: vistaAdmin(viaje, umbral, dev), token_conductor: token }, 201);
       }
 
       const codigo = normalizarCodigo(url.searchParams.get('codigo'));
@@ -377,7 +528,7 @@ export default async function manejar(req, context) {
       if (accion === 'estado' && metodo === 'POST') {
         const nota = texto(cuerpo.nota, 200, false, 'nota');
         const fallo = await avanzar(db, viaje, cuerpo.estado, nota, 'oficina');
-        return fallo || json({ ok: true, viaje: vistaAdmin(viaje, umbral) });
+        return fallo || json({ ok: true, viaje: vistaAdmin(viaje, umbral, await dispositivoDeViaje(db, viaje)) });
       }
       if (accion === 'enlace-conductor' && metodo === 'POST') {
         if (viaje.estado_actual === ESTADO_FINAL) return error('El viaje ya terminó', 409);
@@ -389,6 +540,13 @@ export default async function manejar(req, context) {
       if (accion === 'eliminar' && metodo === 'POST') {
         await db.borrar(claveViaje(viaje.codigo));
         return json({ ok: true });
+      }
+      if (accion === 'asignar-dispositivo' && metodo === 'POST') {
+        const ref = String(cuerpo.dispositivo || '');
+        if (ref && (!/^[0-9a-f]{16}$/.test(ref) || !(await db.leer(claveDispositivo(ref))))) return error('Motorista no encontrado', 404);
+        viaje.dispositivo = ref || null;
+        await db.escribir(claveViaje(viaje.codigo), viaje);
+        return json({ ok: true, viaje: vistaAdmin(viaje, umbral, await dispositivoDeViaje(db, viaje)) });
       }
     }
 

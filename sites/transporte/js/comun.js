@@ -13,6 +13,7 @@
     var url = new URL(API, location.origin);
     url.searchParams.set('accion', accion);
     if (opciones.codigo) url.searchParams.set('codigo', opciones.codigo);
+    Object.keys(opciones.params || {}).forEach(function (k) { url.searchParams.set(k, opciones.params[k]); });
     var init = { method: opciones.metodo || 'GET', headers: {}, credentials: 'same-origin', cache: 'no-store' };
     if (opciones.cuerpo !== undefined) {
       init.headers['content-type'] = 'application/json';
@@ -47,6 +48,12 @@
       else n.setAttribute(k, v === true ? '' : String(v));
     });
     for (var i = 2; i < arguments.length; i++) agregar(n, arguments[i]);
+    return n;
+  }
+  /** Reemplaza el contenido de un nodo; acepta listas y omite valores vacíos. */
+  function poner(n) {
+    n.replaceChildren();
+    for (var i = 1; i < arguments.length; i++) agregar(n, arguments[i]);
     return n;
   }
   function agregar(n, h) {
@@ -124,6 +131,6 @@
     }));
   }
 
-  window.DT = { llamar: llamar, el: el, icono: icono, fecha: fecha, hace: hace, normalizarCodigo: normalizarCodigo,
+  window.DT = { llamar: llamar, el: el, poner: poner, icono: icono, fecha: fecha, hace: hace, normalizarCodigo: normalizarCodigo,
     mostrarAviso: mostrarAviso, copiar: copiar, lineaTiempo: lineaTiempo, ErrorApi: ErrorApi };
 })();

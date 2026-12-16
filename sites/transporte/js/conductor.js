@@ -71,6 +71,15 @@
 
   function seccionUbicacion() {
     var activa = vigilancia !== null;
+    if (viaje.usa_app && !activa) {
+      var ultima = viaje.app_recibido_en;
+      return el('div', { style: 'margin-top:20px;border-top:1px solid var(--borde);padding-top:16px' },
+        el('div', { class: 'aviso ' + (ultima && Date.now() - Date.parse(ultima) < 15 * 60000 ? 'ok' : 'info'),
+          text: ultima ? 'La app Traccar Client está enviando tu ubicación. Última señal ' + DT.hace(ultima) + '.'
+                       : 'Tu ubicación la envía la app Traccar Client. Ábrela y enciende el servicio.' }),
+        el('button', { class: 'btn btn-linea', type: 'button', style: 'width:100%;margin-top:12px;white-space:normal;line-height:1.3',
+          onclick: function () { iniciarUbicacion(); pintar(); } }, '¿La app no funciona? Compartir desde aquí'));
+    }
     var estado = el('div', { class: 'ubic-estado', id: 'ubic-estado',
       text: activa ? 'Compartiendo ubicación. Deja esta página abierta.' : 'El cliente verá dónde va su carga mientras compartes tu ubicación.' });
     var boton = el('button', { class: 'boton-ubic' + (activa ? ' activo' : ''), type: 'button',
@@ -86,7 +95,7 @@
       viaje = d.viaje;
       DT.mostrarAviso(aviso, 'ok', 'Listo: el viaje quedó en "' + estado + '".');
       if (estado === estados[estados.length - 1]) detenerUbicacion();
-      else if (estado === 'En ruta' && vigilancia === null) iniciarUbicacion();
+      else if (estado === 'En ruta' && vigilancia === null && !viaje.usa_app) iniciarUbicacion();
       pintar();
     } catch (e) {
       boton.disabled = false;

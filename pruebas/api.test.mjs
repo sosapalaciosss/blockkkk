@@ -3,6 +3,7 @@
 process.env.DT_MEMORIA = '1';
 process.env.CLAVE_ADMIN = 'una-clave-larga-de-prueba';
 const { default: api, _vaciarMemoria } = await import('../netlify/functions/api.mjs');
+const { default: traccar } = await import('../netlify/functions/traccar.mjs');
 
 const BASE = 'https://logistica.grupodtodo.com/.netlify/functions/api';
 let fallos = 0, total = 0;
@@ -126,6 +127,78 @@ r = await pedir('rastreo', { codigo: codigo2 }); ok(r.estado === 404, 'viaje eli
 for (let i = 0; i < 30; i++) await pedir('rastreo', { codigo: 'DT-ZZZZ-ZZ' + 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'.slice(i % 29, i % 29 + 2).padEnd(2, 'Z'), ip: '10.0.0.77' });
 r = await pedir('rastreo', { codigo, ip: '10.0.0.77' }); ok(r.estado === 429, 'tras 30 búsquedas fallidas la IP espera: 429');
 r = await pedir('rastreo', { codigo, ip: '10.0.0.78' }); ok(r.estado === 200, 'otra IP sigue pudiendo consultar');
+
+// ---------- app Traccar Client (GPS en segundo plano)
+const GPS = 'https://logistica.grupodtodo.com/.netlify/functions/traccar';
+async function gps({ metodo = 'POST', query = '', cuerpo = null, tipo = null, ip = '10.0.1.1' } = {}) {
+  const headers = {}; if (tipo) headers['content-type'] = tipo;
+  const r = await traccar(new Request(GPS + query, { method: metodo, headers, body: cuerpo }), { ip });
+  return r.status;
+}
+const login2 = await pedir('login', { metodo: 'POST', cuerpo: { clave: 'una-clave-larga-de-prueba' }, ip: '10.0.0.50' });
+const cookie2 = login2.cookie.split(';')[0];
+r = await pedir('crear-dispositivo', { metodo: 'POST', cuerpo: { nombre: 'Mario Pérez' } });
+ok(r.estado === 401, 'registrar motorista con app exige sesión');
+r = await pedir('crear-dispositivo', { metodo: 'POST', cookie: cookie2, cuerpo: { nombre: 'Mario Pérez' } });
+ok(r.estado === 201 && /^DT[2-9A-HJKMNP-Z]{24}$/.test(r.datos.identificador) && /^[0-9a-f]{16}$/.test(r.datos.dispositivo.ref), 'registrar motorista con app: identificador secreto de 26 caracteres');
+const idApp = r.datos.identificador, refApp = r.datos.dispositivo.ref;
+r = await pedir('dispositivos', { cookie: cookie2 });
+ok(r.datos.dispositivos.length === 1 && !JSON.stringify(r.datos).includes(idApp) && !('hash' in r.datos.dispositivos[0]), 'la lista de motoristas no revela el identificador ni su hash');
+
+r = await pedir('crear-viaje', { metodo: 'POST', cookie: cookie2, cuerpo: { cliente: 'Súper X', origen: 'Soyapango', destino: 'Sonsonate', conductor: 'Mario Pérez', dispositivo: 'ffffffffffffffff' } });
+ok(r.estado === 400, 'no se puede asignar un motorista con app inexistente');
+r = await pedir('crear-viaje', { metodo: 'POST', cookie: cookie2, cuerpo: { cliente: 'Súper X', origen: 'Soyapango', destino: 'Sonsonate', conductor: 'Mario Pérez', dispositivo: refApp } });
+ok(r.estado === 201 && r.datos.viaje.dispositivo === refApp && r.datos.viaje.dispositivo_nombre === 'Mario Pérez', 'envío asignado al motorista con app');
+const codigoApp = r.datos.viaje.codigo, tokenApp = r.datos.token_conductor;
+
+// Formatos tomados de la prueba oficial de Traccar (OsmAndProtocolDecoderTest)
+let st = await gps({ tipo: 'application/json', cuerpo: JSON.stringify({ device_id: 'DTFALSOFALSOFALSOFALSOFALS', location: { timestamp: new Date().toISOString(), coords: { latitude: 13.7, longitude: -89.2, accuracy: 5, speed: 0, heading: -1, altitude: 5 } } }) });
+ok(st === 404, 'app con identificador falso (JSON): 404 como el servidor oficial');
+st = await gps({ query: '?id=DTFALSOFALSOFALSOFALSOFALS&lat=13.7&lon=-89.2' });
+ok(st === 400, 'app con identificador falso (parámetros): 400 como el servidor oficial');
+
+r = await pedir('conductor-estado', { metodo: 'POST', codigo: codigoApp, token: tokenApp, cuerpo: { estado: 'En ruta' } });
+const t1 = new Date(Date.now() - 1000).toISOString();
+st = await gps({ tipo: 'application/json', cuerpo: JSON.stringify({ location: { timestamp: t1, coords: { latitude: 13.6929, longitude: -89.2182, accuracy: 8, speed: 12, heading: 90, altitude: 650 }, is_moving: true, odometer: 0, event: 'motionchange', battery: { level: 0.8, is_charging: false }, activity: { type: 'in_vehicle' } }, device_id: idApp }) });
+ok(st === 200, 'posición JSON de la app aceptada (200)');
+r = await pedir('rastreo', { codigo: codigoApp });
+ok(r.datos.viaje.ubicacion && r.datos.viaje.ubicacion.lat === 13.6929 && r.datos.viaje.ubicacion.fecha === t1, 'el cliente ve la ubicación que mandó la app');
+r = await pedir('conductor', { codigo: codigoApp, token: tokenApp });
+ok(r.datos.viaje.usa_app === true && r.datos.viaje.app_recibido_en, 'la vista del motorista sabe que la app está enviando');
+
+// Formato de parámetros (versiones anteriores de la app) y posiciones fuera de orden
+st = await gps({ query: `?id=${idApp}&lat=13.8&lon=-89.3&timestamp=${Math.floor(Date.now() / 1000) - 3600}` });
+r = await pedir('rastreo', { codigo: codigoApp });
+ok(st === 200 && r.datos.viaje.ubicacion.lat === 13.6929, 'una posición más vieja que la guardada se ignora');
+r = await pedir('viajes', { cookie: cookie2 });
+ok(r.datos.viajes.find(v => v.codigo === codigoApp).ultima_senal === t1, 'el panel muestra la hora de la última señal');
+
+// latido sin coordenadas y cuerpo como formulario
+st = await gps({ query: `?id=${idApp}` }); ok(st === 200, 'latido sin coordenadas se acepta sin guardar');
+st = await gps({ tipo: 'application/x-www-form-urlencoded', cuerpo: `deviceid=${idApp}&location=13.75,-89.25` });
+ok(st === 200, 'formato de formulario aceptado');
+st = await gps({ tipo: 'application/json', cuerpo: '{malformado' }); ok(st === 400, 'JSON roto: 400');
+st = await gps({ metodo: 'PUT', query: `?id=${idApp}` }); ok(st === 405, 'método no permitido: 405');
+
+// límite de identificadores falsos por IP
+for (let i = 0; i < 30; i++) await gps({ query: `?id=DTINTENTO${i}XXXXXXXXXXXXXXX&lat=1&lon=1`, ip: '10.0.1.99' });
+st = await gps({ query: `?id=${idApp}&lat=13.7&lon=-89.2`, ip: '10.0.1.99' }); ok(st === 429, 'tras 30 identificadores falsos la IP espera: 429');
+
+// ubicación de antes de crear el viaje no se muestra
+r = await pedir('crear-viaje', { metodo: 'POST', cookie: cookie2, cuerpo: { cliente: 'Otro', origen: 'A', destino: 'B', conductor: 'Mario Pérez', dispositivo: refApp } });
+const codigoNuevo = r.datos.viaje.codigo, tokenNuevo = r.datos.token_conductor;
+await pedir('conductor-estado', { metodo: 'POST', codigo: codigoNuevo, token: tokenNuevo, cuerpo: { estado: 'En ruta' } });
+r = await pedir('rastreo', { codigo: codigoNuevo }); ok(r.datos.viaje.ubicacion === null, 'no se muestra una ubicación anterior a la creación del envío');
+
+// desasignar y eliminar motorista
+r = await pedir('asignar-dispositivo', { metodo: 'POST', cookie: cookie2, codigo: codigoApp, cuerpo: { dispositivo: '' } });
+ok(r.estado === 200 && r.datos.viaje.dispositivo === null, 'quitar la app de un envío');
+r = await pedir('eliminar-dispositivo', { metodo: 'POST', cookie: cookie2, cuerpo: {}, codigo: null });
+ok(r.estado === 404, 'eliminar sin referencia: 404');
+const urlElim = new URL(BASE); urlElim.searchParams.set('accion', 'eliminar-dispositivo'); urlElim.searchParams.set('ref', refApp);
+const rr = await api(new Request(urlElim, { method: 'POST', headers: { host: 'logistica.grupodtodo.com', origin: 'https://logistica.grupodtodo.com', 'content-type': 'application/json', cookie: cookie2 }, body: '{}' }), { ip: '10.0.0.50' });
+ok(rr.status === 200, 'eliminar motorista con app');
+st = await gps({ query: `?id=${idApp}&lat=13.7&lon=-89.2`, ip: '10.0.1.2' }); ok(st === 400, 'tras eliminarlo, su identificador deja de funcionar');
 
 // ---------- cerrar sesión
 r = await pedir('logout', { metodo: 'POST', cookie }); ok(/Max-Age=0/.test(r.cookie), 'logout borra la cookie');
